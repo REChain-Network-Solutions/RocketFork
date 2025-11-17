@@ -1,49 +1,16 @@
-import { Room } from '@rocket.chat/core-services';
+import { Room, api } from '@rocket.chat/core-services';
 import type { Emitter } from '@rocket.chat/emitter';
-import { federationSDK, type HomeserverEventSignatures } from '@rocket.chat/federation-sdk';
+import type { HomeserverEventSignatures, UserID, RoomID } from '@rocket.chat/federation-sdk';
+import { federationSDK } from '@rocket.chat/federation-sdk';
 import { Logger } from '@rocket.chat/logger';
 import { Rooms, Subscriptions, Users } from '@rocket.chat/models';
 
 import { createOrUpdateFederatedUser, getUsernameServername } from '../FederationMatrix';
+import { getOrCreateFederatedRoom, getOrCreateFederatedUser } from './helpers';
 
 const logger = new Logger('federation-matrix:member');
 
-async function membershipLeaveAction(data: HomeserverEventSignatures['homeserver.matrix.membership']) {
-	const room = await Rooms.findOne({ 'federation.mrid': data.room_id }, { projection: { _id: 1 } });
-	if (!room) {
-		logger.warn(`No bridged room found for Matrix room_id: ${data.room_id}`);
-		return;
-	}
-
-	const serverName = federationSDK.getConfig('serverName');
-
-	const [affectedUsername] = getUsernameServername(data.state_key, serverName);
-	// state_key is the user affected by the membership change
-	const affectedUser = await Users.findOneByUsername(affectedUsername);
-	if (!affectedUser) {
-		logger.error(`No Rocket.Chat user found for bridged user: ${data.state_key}`);
-		return;
-	}
-
-	// Check if this is a kick (sender != state_key) or voluntary leave (sender == state_key)
-	if (data.sender === data.state_key) {
-		// Voluntary leave
-		await Room.removeUserFromRoom(room._id, affectedUser);
-		logger.info(`User ${affectedUser.username} left room ${room._id} via Matrix federation`);
-	} else {
-		// Kick - find who kicked
-
-		const [kickerUsername] = getUsernameServername(data.sender, serverName);
-		const kickerUser = await Users.findOneByUsername(kickerUsername);
-
-		await Room.removeUserFromRoom(room._id, affectedUser, {
-			byUser: kickerUser || { _id: 'matrix.federation', username: 'Matrix User' },
-		});
-
-		const reasonText = data.content.reason ? ` Reason: ${data.content.reason}` : '';
-		logger.info(`User ${affectedUser.username} was kicked from room ${room._id} by ${data.sender} via Matrix federation.${reasonText}`);
-	}
-}
+type MembershipEvent = HomeserverEventSignatures['homeserver.matrix.membership'];
 
 async function membershipJoinAction(data: HomeserverEventSignatures['homeserver.matrix.membership']) {
 	const room = await Rooms.findOne({ 'federation.mrid': data.room_id });
@@ -85,18 +52,177 @@ async function membershipJoinAction(data: HomeserverEventSignatures['homeserver.
 	await Room.addUserToRoom(room._id, user);
 }
 
+async function handleInvite(event: MembershipEvent): Promise<void> {
+	// eslint-disable-next-line @typescript-eslint/naming-convention
+	const { room_id, sender, state_key, event_id, content, stripped_state } = event;
+
+	const inviterUser = await getOrCreateFederatedUser(sender as UserID);
+	if (!inviterUser) {
+		logger.error(`Failed to get or create inviter user: ${sender}`);
+		return;
+	}
+
+	const inviteeUser = await getOrCreateFederatedUser(state_key as UserID);
+	if (!inviteeUser) {
+		logger.error(`Failed to get or create invitee user: ${state_key}`);
+		return;
+	}
+
+	const roomType = content.membership === 'invite' && content?.is_direct ? 'd' : 'c';
+
+	const createState = stripped_state?.find((state) => state.type === 'm.room.create');
+	const roomOriginDomain = createState?.sender?.split(':')?.pop();
+
+	const roomNameState = stripped_state?.find((state) => state.type === 'm.room.name');
+	const matrixRoomName = roomNameState?.content?.name;
+
+	// if is a DM, use the sender username as the room name
+	// otherwise, use the matrix room name and the room origin domain
+	let roomName: string;
+	if (content?.is_direct) {
+		roomName = sender;
+	} else if (matrixRoomName && roomOriginDomain) {
+		roomName = `${matrixRoomName}:${roomOriginDomain}`;
+	} else {
+		roomName = `${room_id}:${roomOriginDomain}`;
+	}
+
+	// TODO: Consider refactoring to create federated rooms using the Matrix roomId as the Rocket.Chat room name and set the display (visual) name as the fName property.
+	const roomFName = roomName;
+
+	const room = await getOrCreateFederatedRoom(
+		room_id as RoomID,
+		roomFName,
+		roomType,
+		inviterUser._id as UserID,
+		inviterUser.username as UserID,
+	);
+	if (!room) {
+		logger.error(`Room not found or could not be created: ${room_id}`);
+		return;
+	}
+
+	await Room.addUserToRoom(room._id, inviteeUser, inviterUser, {
+		invited: true,
+		federation: { inviteEventId: event_id, inviterUsername: inviterUser.username },
+	});
+
+	logger.info(`Successfully processed invite event ${event_id}`);
+}
+
+async function handleJoin(event: MembershipEvent): Promise<void> {
+	// eslint-disable-next-line @typescript-eslint/naming-convention
+	const { room_id, state_key, event_id } = event;
+
+	const joiningUser = await getOrCreateFederatedUser(state_key as UserID);
+	if (!joiningUser) {
+		logger.error(`Failed to get or create joining user: ${state_key}`);
+		return;
+	}
+
+	const room = await Rooms.findOne({ 'federation.mrid': room_id });
+	if (!room) {
+		logger.warn(`Join event for unknown room: ${room_id} - user may be joining before room creation event received`);
+		return membershipJoinAction(event);
+	}
+
+	const subscription = await Subscriptions.findOne({
+		'rid': room._id,
+		'u._id': joiningUser._id,
+	});
+
+	if (!subscription) {
+		logger.info(`User ${state_key} joining room ${room_id} directly (no prior invite)`);
+		return membershipJoinAction(event);
+	}
+
+	logger.info(`User ${state_key} accepting invite to room ${room_id}`);
+
+	await Subscriptions.updateOne(
+		{ _id: subscription._id },
+		{
+			$unset: {
+				'invited': 1,
+				'federation.inviteEventId': 1,
+				'federation.inviterUsername': 1,
+			},
+			$set: {
+				open: true,
+				alert: false,
+				_updatedAt: new Date(),
+			},
+		},
+	);
+
+	logger.info(`Successfully processed join event ${event_id}`);
+}
+
+async function handleLeave(event: MembershipEvent): Promise<void> {
+	// eslint-disable-next-line @typescript-eslint/naming-convention
+	const { room_id, state_key } = event;
+
+	const leavingUser = await getOrCreateFederatedUser(state_key as UserID);
+	if (!leavingUser) {
+		logger.error(`Failed to get or create leaving user: ${state_key}`);
+		return;
+	}
+
+	const room = await Rooms.findOne({ 'federation.mrid': room_id });
+	if (!room) {
+		logger.warn(`Leave event for unknown room: ${room_id}`);
+		return;
+	}
+
+	const subscription = await Subscriptions.findOne({
+		'rid': room._id,
+		'u._id': leavingUser._id,
+	});
+	if (!subscription) {
+		logger.warn(`Leave event for user without subscription: ${state_key} in room ${room_id}`);
+		return;
+	}
+
+	const wasInvited = subscription.invited === true;
+	if (wasInvited && room.t === 'd') {
+		const dmSubscriptions = await Subscriptions.findByRoomId(room._id).toArray();
+		await Subscriptions.deleteMany({ rid: room._id });
+
+		for (const sub of dmSubscriptions) {
+			void api.broadcast('watch.subscriptions', { clientAction: 'removed', subscription: sub });
+		}
+
+		await Rooms.deleteOne({ _id: room._id });
+	} else {
+		const deletedSubscription = await Subscriptions.removeByRoomIdAndUserId(room._id, leavingUser._id);
+		if (deletedSubscription) {
+			void api.broadcast('watch.subscriptions', { clientAction: 'removed', subscription: deletedSubscription });
+		}
+
+		if (!wasInvited && room.t !== 'd') {
+			await Rooms.incUsersCountById(room._id, -1);
+		}
+	}
+}
+
 export function member(emitter: Emitter<HomeserverEventSignatures>) {
 	emitter.on('homeserver.matrix.membership', async (data) => {
 		try {
-			if (data.content.membership === 'leave') {
-				return membershipLeaveAction(data);
-			}
+			switch (data.content.membership) {
+				case 'invite':
+					await handleInvite(data);
+					break;
 
-			if (data.content.membership === 'join') {
-				return membershipJoinAction(data);
-			}
+				case 'join':
+					await handleJoin(data);
+					break;
 
-			logger.debug(`Ignoring membership event with membership: ${data.content.membership}`);
+				case 'leave':
+					await handleLeave(data);
+					break;
+
+				default:
+					logger.warn(`Unknown membership type: ${data.content.membership}`);
+			}
 		} catch (error) {
 			logger.error('Failed to process Matrix membership event:', error);
 		}
